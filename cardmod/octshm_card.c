@@ -19,6 +19,7 @@
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/if_ether.h>
+#include <linux/if_vlan.h>
 #include <linux/rtnetlink.h>
 #include <linux/proc_fs.h>
 #include <linux/uaccess.h>
@@ -212,7 +213,10 @@ static int ztx;			/* 1: zero-copy TX. host->card frame is DMA'd (DPI INBOUND)
 				 * host PIO'ing it byte-by-byte over PCIe into the card window.
 				 * Frees the host CPU (the real host->card TX cost). dma=2 only. */
 module_param(ztx, int, 0444);
-static int zc;			/* 1: zero-copy TX. Instead of alloc a 9KB skb + memcpy the
+static int zc;			/* UNSAFE, leave 0: the slot is handed back to the host before PKO has
+				 * read it; when PKO lags by a ring (128 frames) the host overwrites it
+				 * and the wrong payload goes out (measured: ~1 bad MB per 600).
+				 * 1: zero-copy TX. Instead of alloc a 9KB skb + memcpy the
 				 * frame out of the card window, build a tiny skb (14B eth header
 				 * only) + a paged frag pointing straight AT the window slot, so
 				 * PKO gathers the body by DMA -- no big alloc, no memcpy. The slot
@@ -227,13 +231,12 @@ static int bindcpu;		/* 1: pin worker[i] to cpu i (kthread_bind). With nworkers 
 				 * collapses to ~0.6G under TX otherwise -- pure CPU contention). */
 module_param(bindcpu, int, 0444);
 
-/* per-DPI-queue ring of 8-byte {len,phase} headers (DMA source for hrx). A ring of
- * 64 gives ample headroom: the header is consumed by the DPI well before we wrap.
+/* One 8-byte {len,phase} header per RX slot (DMA source for hrx). Per slot, not a
+ * free-running ring: the cell is rewritten only when the slot is re-claimed, i.e. after
+ * the host consumed it, which proves the DPI is done reading it.
  * MUST be kmalloc'd (linear map) not a module-static array (vmalloc space, where
- * virt_to_phys is invalid -> DPI would read the wrong physaddr). Flat [k*64+hi]. */
+ * virt_to_phys is invalid -> DPI would read the wrong physaddr). Flat [port*RING_SZ+slot]. */
 static struct octshm_desc *hrx_hdr;
-static u32 hrx_hi[8];
-#define HRX_H(k, hi) (&hrx_hdr[(k) * 64 + (hi)])
 #define ZTX_RINGD 128		/* ztx: max outstanding per DPI queue (seq-source ring) */
 static u64 *ztx_done, *ztx_src;	/* ztx completion + marker-source cells (see ztx_post) */
 
@@ -253,7 +256,7 @@ static int dpi_nic_init(void)
 	if (!dpi_region)
 		return -ENOMEM;
 	if (hrx && !hrx_hdr)	/* kmalloc (linear map): virt_to_phys valid for DPI src */
-		hrx_hdr = kzalloc(DPI_NQ * 64 * sizeof(*hrx_hdr), GFP_KERNEL);
+		hrx_hdr = kzalloc(2 * RING_SZ * sizeof(*hrx_hdr), GFP_KERNEL);	/* MAXPORT */
 	if (ztx && !ztx_done) {	/* pipelined-TX completion cells (linear map for DPI) */
 		ztx_done = kzalloc(DPI_NQ * sizeof(u64), GFP_KERNEL);
 		ztx_src  = kzalloc(DPI_NQ * ZTX_RINGD * sizeof(u64), GFP_KERNEL);
@@ -315,14 +318,26 @@ static int dpi_nic_init(void)
 				 * frame (jumbo) use two local source pointers (nfst=2) so
 				 * each stays under the limit; one pcie dest (16-bit length). */
 
-static void host_write_dpi_h(u64 busaddr, const void *src, u32 len, u32 phase)
+/* Wait until queue q has executed everything posted: dbell (not yet fetched, bits 31:0) AND
+ * fcnt (fetched, still in the engine, bits 38:32). Call with dpi_lock held. */
+static int dpi_drain(int q, int spins)
+{
+	while (spins--) {
+		if ((cvmx_read_csr(CVMX_ADD_IO_SEG(DPIR_COUNTS(q))) &
+		     0x0000007FFFFFFFFFull) == 0)
+			return 0;
+		cpu_relax();
+	}
+	return -1;
+}
+
+static void host_write_dpi_h(u64 busaddr, const void *src, u32 len, u32 phase, u32 cell)
 {
 	int k = DPI_RR_K(), q = DPI_Q0 + k;
 	u64 srcp = virt_to_phys((void *)src);
 	u32 doff = hrx ? HRX_HDR : 0;		/* data sits after the header in hrx mode */
 	u64 cmd[5];
 	unsigned long fl;
-	int spins, nw;
 
 	if (len > 2 * DPI_MAXLEN) {		/* >16000: shouldn't happen, CPU fallback */
 		host_write(busaddr + doff, src, len);
@@ -356,11 +371,10 @@ static void host_write_dpi_h(u64 busaddr, const void *src, u32 len, u32 phase)
 		if (ok && hrx && hrx_hdr) {	/* header LAST: posted after data -> DPI FIFO
 					 * lands it after the data, so host seeing the
 					 * phase == data ready */
-			u32 hi = hrx_hi[k]; u64 hp;
-			HRX_H(k, hi)->len = cpu_to_le32(len);
-			HRX_H(k, hi)->flags = cpu_to_le32(phase);
-			hrx_hi[k] = (hi + 1) & 63;
-			hp = virt_to_phys(HRX_H(k, hi));
+			u64 hp = virt_to_phys(&hrx_hdr[cell]);
+
+			hrx_hdr[cell].len = cpu_to_le32(len);
+			hrx_hdr[cell].flags = cpu_to_le32(phase);
 			cmd[0] = ((u64)1 << 44) | ((u64)1 << 40);
 			cmd[1] = ((u64)(8 & 0x1FFF) << 40) | (hp & 0x0000000FFFFFFFFFull);
 			cmd[2] = ((u64)8 & 0xFFFFull) << 48;
@@ -370,19 +384,14 @@ static void host_write_dpi_h(u64 busaddr, const void *src, u32 len, u32 phase)
 				ok = 0;		/* header MUST land or the host slot
 						 * stalls forever: fall back whole-frame */
 		}
-		if (nposted) {		/* ring what was queued -- content-identical to the
-					 * CPU fallback, so a late DPI landing is harmless */
+		if (nposted) {
 			CVMX_SYNCWS;
 			cvmx_write_csr(CVMX_ADD_IO_SEG(DPIR_DBELL(q)), nposted);
 		}
-		if (dpiwait && nposted) {
-			for (spins = 0; spins < 20000; spins++) {
-				if ((cvmx_read_csr(CVMX_ADD_IO_SEG(DPIR_COUNTS(q))) &
-				     0x00000000FFFFFFFFull) == 0)
-					break;
-				cpu_relax();
-			}
-		}
+		/* !ok: the CPU rewrites the slot below and the host may then recycle it, so a
+		 * late DPI write would land in somebody else's frame -> always drain first. */
+		if ((dpiwait || !ok) && nposted)
+			dpi_drain(q, 20000);
 		spin_unlock_irqrestore(&dpi_lock[k], fl);
 		if (!ok) {
 			struct octshm_desc hdr;
@@ -396,12 +405,11 @@ static void host_write_dpi_h(u64 busaddr, const void *src, u32 len, u32 phase)
 			}
 		}
 	}
-	(void)nw;
 }
 
 static void host_write_dpi(u64 busaddr, const void *src, u32 len)
 {
-	host_write_dpi_h(busaddr, src, len, 0);
+	host_write_dpi_h(busaddr, src, len, 0, 0);
 }
 
 /* Scatter-gather DPI: DMA a possibly non-linear skb (jumbo) to a contiguous host
@@ -434,12 +442,12 @@ static int post_seg(int q, u32 *nposted, u64 sp, u32 seglen, u64 dstbase, u32 *d
 }
 
 static void host_write_dpi_skb(u64 busaddr, struct sk_buff *skb, const void *l2,
-			       u32 flen, u32 phase)
+			       u32 flen, u32 phase, u32 cell)
 {
 	int k = DPI_RR_K(), q = DPI_Q0 + k;
 	u32 head = (u32)((const unsigned char *)skb->data -
 			 (const unsigned char *)l2) + skb_headlen(skb);
-	u32 dst = hrx ? HRX_HDR : 0, nposted = 0, i, spins;
+	u32 dst = hrx ? HRX_HDR : 0, nposted = 0, i;
 	unsigned long fl;
 	int ok;
 
@@ -452,26 +460,17 @@ static void host_write_dpi_skb(u64 busaddr, struct sk_buff *skb, const void *l2,
 			      skb_frag_size(f), busaddr, &dst);
 	}
 	if (ok && hrx && hrx_hdr) {			/* header LAST -> lands after data (FIFO) */
-		u32 hi = hrx_hi[k], hd = 0;
-		HRX_H(k, hi)->len = cpu_to_le32(flen);
-		HRX_H(k, hi)->flags = cpu_to_le32(phase);
-		hrx_hi[k] = (hi + 1) & 63;
-		ok = post_seg(q, &nposted, virt_to_phys(HRX_H(k, hi)), 8, busaddr, &hd);
+		u32 hd = 0;
+
+		hrx_hdr[cell].len = cpu_to_le32(flen);
+		hrx_hdr[cell].flags = cpu_to_le32(phase);
+		ok = post_seg(q, &nposted, virt_to_phys(&hrx_hdr[cell]), 8, busaddr, &hd);
 	}
-	if (nposted) {			/* ring whatever was queued (even on failure: the
-					 * chunks carry the same bytes the CPU fallback will
-					 * write -- content-identical, so a late DPI landing
-					 * is harmless) */
+	if (nposted) {			/* ring whatever was queued, even on failure */
 		CVMX_SYNCWS;
 		cvmx_write_csr(CVMX_ADD_IO_SEG(DPIR_DBELL(q)), nposted);
-		if (dpiwait) {
-			for (spins = 0; spins < 20000; spins++) {
-				if ((cvmx_read_csr(CVMX_ADD_IO_SEG(DPIR_COUNTS(q))) &
-				     0x00000000FFFFFFFFull) == 0)
-					break;
-				cpu_relax();
-			}
-		}
+		if (dpiwait || !ok)	/* !ok: no late DPI write may hit a recycled slot */
+			dpi_drain(q, 20000);
 	}
 	spin_unlock_irqrestore(&dpi_lock[k], fl);
 
@@ -620,6 +619,15 @@ struct ztx_pend { struct sk_buff *skb; struct net_device *dev; u32 seq; u8 k; };
 static struct ztx_pend ztx_fifo[MAX_WORKERS][ZTX_FIFO];
 static u32 ztx_h[MAX_WORKERS], ztx_t[MAX_WORKERS];
 
+/* Send a host frame on the wire untouched. octeon-ethernet makes PKO REWRITE the TCP/UDP checksum
+ * of anything marked ETH_P_IP, which would stamp a valid checksum on a frame damaged on its way
+ * here. The host already computed it: hide the protocol so the receiver can still catch damage. */
+static inline void oct_xmit_wire(struct sk_buff *skb)
+{
+	skb->protocol = htons(ETH_P_802_3);
+	dev_queue_xmit(skb);
+}
+
 /* xmit every pipelined frame whose data has landed (head = oldest seq on this queue) */
 /* Host broadcast frames (ARP, DHCP...) must reach BOTH the card's own stack and the wire. The old
  * code delivered them locally only, so a switch never saw them. Deliver a copy locally, caller
@@ -653,7 +661,7 @@ static void ztx_drain(int id)
 		} else {
 			if (is_broadcast_ether_addr(eh->h_dest))
 				oct_bcast_local(skb);
-			dev_queue_xmit(skb);
+			oct_xmit_wire(skb);
 		}
 		ztx_h[id]++;
 	}
@@ -675,11 +683,57 @@ struct oct_port {
 	atomic_t rx_claim_a;			/* lockfree CAS slot claim */
 	u32 rx_claim;				/* locked-path claim index */
 	u8 rx_done[RING_SZ];			/* ordered-publish flags (non-lockfree) */
+	struct sk_buff *rx_hold[RING_SZ];	/* skb the DPI is reading for this slot: see rx_hold_skb() */
+	spinlock_t tx_pub;			/* in-order xmit + tx_cons publish across workers */
+	struct sk_buff *tx_pend[RING_SZ];	/* copied frames waiting for their turn on the wire */
+	u32 tx_next;				/* next ring position to send */
 	u32 tx_cons_w[MAX_WORKERS];		/* per-worker TX consumer (stride nworkers) */
 	int dma_ready;				/* 0 none, 1 SLI copy, 2 DPI */
 	int idx;
 };
 static struct oct_port pv[MAXPORT];
+
+#define TX_SKIP	((struct sk_buff *)1UL)		/* slot consumed, nothing to send (bad len / no mem) */
+
+static void tx_pend_reset(struct oct_port *p)
+{
+	int i;
+
+	spin_lock_bh(&p->tx_pub);
+	for (i = 0; i < RING_SZ; i++) {
+		if (p->tx_pend[i] && p->tx_pend[i] != TX_SKIP)
+			dev_kfree_skb_any(p->tx_pend[i]);
+		p->tx_pend[i] = NULL;
+	}
+	p->tx_next = 0;
+	spin_unlock_bh(&p->tx_pub);
+}
+
+/* Workers copy their slots in parallel, but must SEND in ring order: each one transmitting on its
+ * own swapped neighbouring packets of the same flow all the time (TCP reads that as loss). Called
+ * with tx_pub held after parking a frame in tx_pend[]: send the run that is now contiguous. */
+static void tx_flush_ordered(struct oct_port *p)
+{
+	struct sk_buff *skb;
+
+	while ((skb = p->tx_pend[p->tx_next & RING_MASK])) {
+		struct ethhdr *eh;
+
+		p->tx_pend[p->tx_next++ & RING_MASK] = NULL;
+		if (skb == TX_SKIP)
+			continue;
+		eh = eth_hdr(skb);
+		if (ether_addr_equal_unaligned(eh->h_dest, p->up_dev->dev_addr)) {
+			skb->pkt_type = PACKET_HOST;
+			netif_rx(skb);
+		} else {
+			if (is_broadcast_ether_addr(eh->h_dest))
+				oct_bcast_local(skb);
+			oct_xmit_wire(skb);
+		}
+	}
+}
+
 static struct task_struct *workers[MAX_WORKERS];
 static int nworkers = 2;	/* rev ~1.93G (rx_lock-driven); 2 = best fwd consistency */
 module_param(nworkers, int, 0444);
@@ -744,7 +798,45 @@ static int bench_fn(void *arg)
  * the frame to host, publish. Runs either inline in the ptype tap (cpu0 NAPI) or,
  * with rxwork=1, on a worker core (DPI parallelized off cpu0). Port resolved from
  * skb->dev so both the tap and the worker drain reach the right ring. */
+/* The DPI reads the frame out of the skb asynchronously (dpiwait=0), so the skb must outlive the
+ * transfer: freeing it right after the doorbell let the NIC refill the buffer with the NEXT packet
+ * while the DMA was still reading -> corrupt frames and loss on the host. Keep a reference per slot
+ * and drop it when the slot is claimed again: that needs the host to have consumed the slot, which
+ * needs the phase header to have landed, which is posted after the data on the same FIFO queue. */
+static void rx_hold_skb(struct oct_port *p, u32 rs, struct sk_buff *skb)
+{
+	struct sk_buff *old = xchg(&p->rx_hold[rs], skb ? skb_get(skb) : NULL);
+
+	if (old)
+		dev_kfree_skb_any(old);
+}
+
+static void oct_rx_deliver_one(struct sk_buff *skb);
+
+/* Frame for the host, as it was on the wire. The card kernel strips the 802.1Q tag into skb
+ * metadata BEFORE the ptype tap runs, so a plain copy reached the host untagged and every VLAN on
+ * top of oct0/oct1 was deaf. Put the tag back on a private copy (the skb is shared with the stack). */
 static void oct_rx_deliver(struct sk_buff *skb)
+{
+	struct sk_buff *c;
+
+	if (likely(!skb_vlan_tag_present(skb))) {
+		oct_rx_deliver_one(skb);
+		return;
+	}
+	c = skb_clone(skb, GFP_ATOMIC);
+	if (!c)
+		return;
+	__skb_push(c, c->data - skb_mac_header(c));
+	c = __vlan_hwaccel_push_inside(c);		/* un-shares the header; frees c on failure */
+	if (!c)
+		return;
+	skb_reset_mac_header(c);
+	oct_rx_deliver_one(c);
+	dev_kfree_skb_any(c);
+}
+
+static void oct_rx_deliver_one(struct sk_buff *skb)
 {
 	struct oct_port *p = port_of_dev(skb->dev);
 	unsigned char *l2;
@@ -801,13 +893,15 @@ static void oct_rx_deliver(struct sk_buff *skb)
 		if (linrx && skb_headlen(skb) < skb->len &&
 		    skb_linearize(skb) == 0)
 			l2 = skb_mac_header(skb);	/* head may have moved */
+		rx_hold_skb(p, rs, skb);
 		t1 = cvmx_get_cycle();
 		if (linrx && skb_headlen(skb) == skb->len)
 			host_write_dpi_h(p->rx_dma_base + (u64)rs * BUF_SZ, l2, len,
-					 hrx ? RX_PHASE(claim) : 0);
+					 hrx ? RX_PHASE(claim) : 0, p->idx * RING_SZ + rs);
 		else				/* scatter-gather head + frags */
 			host_write_dpi_skb(p->rx_dma_base + (u64)rs * BUF_SZ, skb, l2,
-					   len, hrx ? RX_PHASE(claim) : 0);
+					   len, hrx ? RX_PHASE(claim) : 0,
+					   p->idx * RING_SZ + rs);
 		t2 = cvmx_get_cycle();
 		rxp_cyc_dpi += t2 - t1;
 	}
@@ -926,6 +1020,7 @@ static int worker_fn(void *arg)
 					p->txd[s].flags = cpu_to_le32(TX_PHASE(s) ^ 1u);
 				for (s = 0; s < (u32)nworkers && s < MAX_WORKERS; s++)
 					p->tx_cons_w[s] = s;
+				tx_pend_reset(p);
 				wmb();
 				if (!dpi_up) {		/* shared engine: init once */
 					octdma_setup();	/* SLI outbound (needed by DPI too) */
@@ -1014,7 +1109,7 @@ static int worker_fn(void *arg)
 		 * no tx_lock; workers drain disjoint slots + PKO-xmit in parallel. */
 		for (pi = 0; pi < ports; pi++) {
 			struct oct_port *p = &pv[pi];
-			struct sk_buff *skb;
+			struct sk_buff *skb, *pend = TX_SKIP;
 			u32 tc, ts, len, i, m;
 
 			if (!p->dma_ready || !p->up_dev)
@@ -1108,32 +1203,29 @@ static int worker_fn(void *arg)
 					ztx_t[id]++;
 				}				/* bad len: slot consumed, no post */
 			} else if (len >= ETH_HLEN && len <= BUF_SZ &&
-				   (skb = netdev_alloc_skb(p->up_dev, BUF_SZ + NET_IP_ALIGN))) {
+				   (skb = netdev_alloc_skb(p->up_dev, len + NET_IP_ALIGN))) {
 				/* PIO copy path: host already wrote the frame into the window */
-				struct ethhdr *eh;
-
 				skb_reserve(skb, NET_IP_ALIGN);
 				memcpy(skb_put(skb, len), p->txbuf + ts * BUF_SZ, len);
 				skb->dev = p->up_dev;
 				skb_reset_mac_header(skb);
 				skb->protocol = eth_hdr(skb)->h_proto;
-				eh = eth_hdr(skb);
-				if (ether_addr_equal_unaligned(eh->h_dest, p->up_dev->dev_addr)) {
-					skb->pkt_type = PACKET_HOST;
-					netif_rx(skb);
-				} else {
-					if (is_broadcast_ether_addr(eh->h_dest))
-						oct_bcast_local(skb);
-					dev_queue_xmit(skb);
-				}
+				pend = skb;			/* sent by tx_flush_ordered() */
 			}
 			/* slot consumed: advance this worker's consumer. */
+			spin_lock_bh(&p->tx_pub);	/* or a stale minimum can overwrite a newer one */
+			if (!zc && !ztx) {
+				p->tx_pend[ts] = pend;
+				tx_flush_ordered(p);
+			}
 			p->tx_cons_w[id] = tc + nworkers;
 			m = p->tx_cons_w[0];
 			for (i = 1; i < (u32)nworkers; i++)
 				if ((s32)(p->tx_cons_w[i] - m) < 0)
 					m = p->tx_cons_w[i];
+			wmb();				/* slot fully copied before it is released */
 			p->ctrl->tx_cons = cpu_to_le32(m);
+			spin_unlock_bh(&p->tx_pub);
 			did = 1;
 		}
 		ztx_drain(id);				/* xmit frames whose inbound DMA completed */
@@ -1247,6 +1339,7 @@ static int __init octshm_init(void)
 		p->phys = page_to_phys(p->pages);
 		memset(p->base, 0, 1UL << (WIN_ORDER + PAGE_SHIFT));
 		p->idx   = i;
+		spin_lock_init(&p->tx_pub);
 		p->ctrl  = (struct octshm_ctrl *)(p->base + CTRL_OFF);
 		p->txd   = (struct octshm_desc *)(p->base + TXDESC_OFF);
 		p->rxd   = (struct octshm_desc *)(p->base + RXDESC_OFF);
@@ -1277,6 +1370,8 @@ static int __init octshm_init(void)
 
 		cvmx_write_csr(CVMX_ADD_IO_SEG(PEM_BAR1_IDX1), idx1);
 	}
+	if (zc)
+		pr_warn("octshm: zc=1 can send corrupted frames under load, use zc=0\n");
 	if (wpar) {	/* partition L2: IOB (PIO/IO allocation) confined to `wpar` ways */
 		cvmx_write_csr(CVMX_ADD_IO_SEG(L2C_WPAR_IOBX(0)), (u64)(wpar & 0xFFFF));
 		cvmx_write_csr(CVMX_ADD_IO_SEG(L2C_WPAR_IOBX(1)), (u64)(wpar & 0xFFFF));
@@ -1424,6 +1519,13 @@ static void __exit octshm_exit(void)
 	}
 	kfree(hrx_hdr);
 	kfree(ztx_done); kfree(ztx_src);
+	for (i = 0; i < ports; i++) {			/* DPI is stopped: drop the skbs it was reading */
+		int s;
+
+		for (s = 0; s < RING_SZ; s++)
+			rx_hold_skb(&pv[i], s, NULL);
+		tx_pend_reset(&pv[i]);
+	}
 	for (i = 0; i < ports; i++)
 		if (pv[i].pages)
 			__free_pages(pv[i].pages, WIN_ORDER);

@@ -46,18 +46,18 @@ across PCIe), which is what lifts RX to **8.1–8.8 Gb/s**. The card's eight POW
 are spread over cpu2-7 so RX capture runs on six cores while the two zero-copy TX workers
 keep cpu0-1. See [DMA-DESIGN](DMA-DESIGN.md).
 
-### TX (host → card) — PIO fill + zero-copy PKO gather
+### TX (host → card) — PIO fill + in-order copy
 
 The host posts frames by writing directly into the BAR2 TX buffer (write-combining), with a
 CAS-claimed slot + per-slot TX phase so multiple host TX queues (`ntxq`) can fill the single
-ring in parallel; the card drains by phase. On the card side (`zc=1`, default) the drain is
+ring in parallel; the card drains by phase. On the card side two workers
+copy the slots in parallel and transmit them in ring order (`zc=0`, default). The older `zc=1` mode is
 **zero-copy**: instead of allocating a 9 KB skb and `memcpy`-ing the window slot into it, the
 worker copies only the 64 B of L2-L4 headers linear and hands PKO a **frag pointing straight
 at the window slot**, so the NIC DMA-gathers the payload with no big alloc and no payload
 copy. That removes the per-frame CPU wall and takes TX to **line-rate 10 GbE** (see
-[PERFORMANCE](PERFORMANCE.md)). Slot reuse needs no completion handshake: PKO drains at wire
-faster than the host fills over PCIe, so ring depth (128) alone guarantees a slot is done
-transmitting before the host wraps to it. (The *inbound-DPI* variant — card DMA-*reads* host
+[PERFORMANCE](PERFORMANCE.md)), **but it corrupts data**: the slot is released before PKO has read
+it, and ring depth (128) does not guarantee the host will not overwrite it first. Do not use it. (The *inbound-DPI* variant — card DMA-*reads* host
 RAM — is a different path and stays off: read-latency-bound, slower than PIO fill.)
 
 ## XAUI uplink (`octcarrier`)
@@ -86,7 +86,7 @@ u-boot env is described in [FLASHING](FLASHING.md).
 ## Not implemented
 
 - **Inbound-DPI TX** — the card-DMA-reads-host-RAM variant is read-latency-bound and loses to
-  PIO fill; TX uses PIO fill + a zero-copy PKO frag gather on the card (`zc=1`).
+  PIO fill; TX uses PIO fill + a copy on the card.
 - **Flashing the card OS** — the NIC image is pushed into DRAM at every boot, never written to
   the card's flash. The one permanent write is the u-boot env in NAND (see [FLASHING](FLASHING.md)).
 - **Serial-free *first* install** — the one-time u-boot provisioning still needs the serial

@@ -53,7 +53,7 @@ sudo ip link set oct0 mtu 9000 up
 | `base` | `0` | BAR2 phys; `0` = auto-discover via PCI `177d:0092` |
 | `dma` | `0` | `1` = enable DMA RX path |
 | `hrx` | `0` | host-RAM RX descriptors (DPI writes an 8-byte header) |
-| `rxthreads` | `1` | parallel RX drain threads (1/2/4/8) |
+| `rxthreads` | `1` | parallel RX drain threads (1/2/4/8); more than 1 reorders packets within a flow |
 | `ntxq` | `1` | TX queues (multi-core xmit) |
 | `poll_us` | `200` | RX poll interval |
 | `rxbatch` | `1` | deliver each drain batch via `netif_receive_skb_list` |
@@ -62,7 +62,7 @@ sudo ip link set oct0 mtu 9000 up
 | `p_base_mw` | `18000` | power model baseline, mW (see [below](#card-temperature-and-power)) |
 | `p_gbps_mw` | `700` | power model traffic term, mW per Gbit/s |
 
-The autostart uses `ports=2 dma=1 hrx=1 rxthreads=8 ntxq=8 poll_us=20`.
+The autostart uses `ports=2 dma=1 hrx=1 rxthreads=1 ntxq=8 poll_us=20`.
 
 ## Benchmarking
 

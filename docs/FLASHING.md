@@ -75,7 +75,7 @@ OPENWRT_DIR=~/openwrt CLONE=1 ./openwrt/build-openwrt.sh   # clones the pinned c
   | `octcarrier` | `dev=xaui0,xaui1 ipd_port=0,16` | un-gate both XAUI TX paths |
   | `octshm_card` | `ports=2 uplink=xaui0,xaui1` | one shared-memory ring pair per SFP+ port |
   | | `dma=2 hrx=1 dpiwait=0` | DPI RX into host RAM, async doorbell |
-  | | `zc=1 nworkers=2 bindcpu=1` | zero-copy PKO TX gather on two pinned workers |
+  | | `zc=0 nworkers=2 bindcpu=1` | copying TX on two pinned workers (`zc=1` corrupts data, see [PERFORMANCE](PERFORMANCE.md)) |
   | | `lockfree=1 rxdrop=1` | phase-bit rings, drop after the host tap |
 
   Card-side parameters not in that list (`bench`, `blen`, `linrx`, `l2ca`, `wpar`, `ztx`,
@@ -94,6 +94,19 @@ Result is an **initramfs** image, e.g.
 > stamps to force the initramfs cpio relink, then re-run the install. The initramfs is
 > uncompressed inside the ELF — `grep -a` the `.bin` for a module string to confirm the
 > embed.
+
+### Change only the card module or `rc.local` (no OpenWrt rebuild)
+
+The initramfs inside the image is an uncompressed cpio, so files can be replaced in place:
+
+```bash
+mips64-openwrt-linux-musl-strip --strip-debug octshm_card.ko
+python3 openwrt/patch-image.py old.bin new.bin root/octshm_card.ko=octshm_card.ko etc/rc.local=openwrt/files/etc/rc.local
+```
+
+The module must be built against the **same kernel config** as the image: the vermagic string does not
+catch a mismatch. To check, compare the hash in `usr/lib/opkg/info/kernel.control` inside the image
+(`5.10.149-1-<hash>`) with `grep '=[ym]' .config.set | LC_ALL=C sort | md5sum` in your kernel tree.
 
 ## 3. One-time u-boot provisioning (serial, once) — `scripts/card-prep-hostboot.sh`
 

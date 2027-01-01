@@ -1,5 +1,9 @@
 # Performance
 
+> **The numbers below were taken with `zc=1` and `rxthreads=8`, which are no longer used**: they were
+> fast but lost, reordered and silently corrupted packets. See [Data integrity](#data-integrity). The
+> 10 GbE figures have not been re-measured with the safe settings yet; expect lower TX.
+
 Measured with `iperf3 -P8`, MTU 9000, on a fresh card boot, over a DAC to a 10 GbE peer.
 
 ## Per-port, one port at a time
@@ -26,14 +30,13 @@ measurement pass on a single fresh boot.
 >    direction, so 10 Gb/s per port one-way is within budget. A Secondary Bus Reset leaves the card's
 >    MPS at 128 B while the bridge is 256 B; `octboot` re-matches the card to **256 B**
 >    (`setpci … CAP_EXP+8.w`) → `oct0` FWD 7.75 → 8.29 Gb/s.
-> 2. **Zero-copy TX (`zc=1`, now default).** The old TX path did a `netdev_alloc_skb(9216)` + a 9 KB
+> 2. **Zero-copy TX (`zc=1`, default until v1.0.20).** The old TX path did a `netdev_alloc_skb(9216)` + a 9 KB
 >    cold-cache `memcpy` of the PCIe-written window into the skb for *every* frame (~43 µs/frame) —
 >    that per-packet CPU cost, not the link or the DMA engine (which benches > 14 Gb/s), was the wall
 >    at 8.3 Gb/s. `zc` instead copies only the **64 B of L2-L4 headers** linear and hands PKO a
 >    **frag pointing straight at the window slot**, so the NIC DMA-gathers the 9 KB payload with no
->    big alloc and no payload copy. Slot reuse is safe by ring depth (128 slots) — PKO drains at wire
->    (9.89 Gb/s) faster than the host fills over PCIe (≤ 8.4 Gb/s), so a slot is always done
->    transmitting before the host wraps to it. Result: `oct0` FWD **8.29 → 9.71 Gb/s**.
+>    big alloc and no payload copy. **This turned out to be unsafe**: nothing guarantees PKO has read
+>    the slot before the host wraps to it, so it is off now ([Data integrity](#data-integrity)). Result: `oct0` FWD **8.29 → 9.71 Gb/s**.
 
 > **Getting the header split right mattered.** A first cut put only the 14 B Ethernet header linear and
 > the IP+TCP headers in the frag; the octeon-ethernet TX path reads `ip_hdr(skb)` from the *linear*
@@ -112,6 +115,32 @@ goodput dies under that loss. Even with both directions app-paced, TCP holds at 
 | UDP / loss-tolerant | **13.5 Gb/s** (8.7 TX + 4.8 RX) |
 | TCP, both sides paced | ~6.8 Gb/s (4.0 + 2.8) |
 | TCP, unpaced (default) | ~9.6 Gb/s (TX-priority, RX ~0) |
+
+## Data integrity
+
+Found by sending blocks with a known md5 over a raw TCP socket, where a 1 GbE peer is the bottleneck.
+TCP did not notice: the card recomputes the TCP checksum in hardware, so a frame damaged between host
+and card left with a *valid* checksum.
+
+| problem | cause | fix |
+|---|---|---|
+| corrupted data, host → peer (5 bad MB in 3000) | `zc=1` released the slot before PKO had read it, and the host overwrote it | `zc=0`: copy, then release |
+| corruption invisible to TCP | `octeon-ethernet` rewrites the checksum of anything marked `ETH_P_IP` | host frames are sent with the protocol hidden, so the host's checksum survives |
+| RX buffer reused while the DPI was still reading it | `dpiwait=0` freed the skb right after the doorbell | the skb is held until its slot is claimed again |
+| packets out of order, peer → host | `rxthreads=8` delivered one flow from 8 CPUs | one drain thread + RPS (`nic-up.sh`) |
+| packets out of order, host → peer | each TX worker transmitted on its own | workers copy in parallel, send in ring order |
+| frames dropped when the TX ring filled | `octnic` dropped instead of stopping the queue | the queue is stopped and woken |
+| RX loss on a busy host | the drain thread waited for its scheduler turn (the ring lasts ~1.5 ms at 1 Gb/s) | the thread runs at low real-time priority |
+| VLANs on top of `octN` received nothing | the card kernel strips the 802.1Q tag before the tap | the tag is put back |
+
+After the fixes, same rig and busy host: 0 bad blocks in 14 GB (both directions, also at the same
+time), ~100 MB/s on the 1 GbE path. In a 3 GB run each way, out-of-order events went from 569 k to 13
+(host → peer) and from 992 k to 198 (peer → host). What is still retransmitted host → peer is mostly the
+switch dropping at its 10G → 1G step.
+
+The fix needs **both** sides: a card image with this `octshm_card.ko` and `rc.local` (images up to
+v1.0.20 still boot with `zc=1`) and this `octnic`. The FreeBSD and Windows host drivers were not changed
+or tested here; the Windows one defaults to 2 RX threads, so it can still reorder.
 
 ## Takeaways
 

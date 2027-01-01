@@ -14,7 +14,7 @@ set -u
 DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 REPO="$(dirname "$DIR")"
 HRX=${HRX:-1}		# host-RAM RX descriptors (matches the card image's rc.local hrx=1)
-RXTH=${RXTH:-8}		# parallel host RX drain threads (REV ~2.75G->8.9G). Needs HRX.
+RXTH=${RXTH:-1}		# host RX drain threads. >1 reorders packets inside a flow: use RPS (below).
 NTXQ=${NTXQ:-8}		# multi-queue TX (FWD): N host txqs -> N cores PIO in parallel
 ZTX=${ZTX:-}		# zero-copy TX (empty=off). WORKS now (pipelined inbound DPI, xtype fix),
 			# but ~6.6G < PIO 7.75G: card-reads-host is read-latency-bound vs posted
@@ -64,6 +64,12 @@ setup_port() { # oct cidr-or-empty(=DHCP)
     echo "[$OCT] up (DHCP via dhclient, mtu ${MTU:-1500})"
   fi
 }
-setup_port oct0 "$IP0"
-[ "$PORTS" -ge 2 ] && setup_port oct1 "$IP1"
+# RPS: spread the protocol work over the CPUs per flow (order kept), instead of N drain threads
+rps() {
+  local q n m; n=$(nproc); [ "$n" -gt 32 ] && n=32
+  m=$(printf '%x' $(( (1 << n) - 1 )))
+  for q in /sys/class/net/$1/queues/rx-*/rps_cpus; do [ -e "$q" ] && echo "$m" > "$q"; done
+}
+setup_port oct0 "$IP0"; rps oct0
+[ "$PORTS" -ge 2 ] && { setup_port oct1 "$IP1"; rps oct1; }
 exit 0

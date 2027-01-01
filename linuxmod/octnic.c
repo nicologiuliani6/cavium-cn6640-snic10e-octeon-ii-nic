@@ -64,7 +64,10 @@ static int ntxq = 1;		/* multi-queue TX: N netdev txqs -> N cores xmit in parall
 				 * PIO, card drains by phase). Mirrors the rxthreads RX win for FWD. */
 module_param(ntxq, int, 0444);
 #define TX_PHASE(tp)  (((tp) >> 7) & 1u)	/* log2(RING_SZ)=7 */
-static int rxthreads = 1;	/* hrx only: N parallel drain threads, each owning slots
+static int rxthreads = 1;	/* keep 1: with more, frames of ONE flow are handed to the stack by
+				 * different CPUs, out of order (TCP sees it as loss). Spread the
+				 * protocol work with RPS instead (nic-up.sh), which keeps flows in order.
+				 * hrx only: N parallel drain threads, each owning slots
 				 * s where s%N==tid. Card fills the single ring in claim order;
 				 * a per-slot phase in RAM lets threads drain disjoint slots in
 				 * parallel (no in-order single-drain wall). Must be a power of 2
@@ -105,6 +108,8 @@ struct host_port {
 	u32 tp_shadow;				/* host TX producer */
 	u32 tc_cache;				/* last observed card TX consumer */
 	u32 rc_shadow;				/* host RX consumer */
+	int tx_stopped;				/* a txq found the ring full: poll thread 0 wakes it */
+	bool synced;				/* ring indices already agreed with the card */
 	int idx;
 };
 static struct host_port hp[MAXPORT];
@@ -174,9 +179,20 @@ static netdev_tx_t oct_xmit(struct sk_buff *skb, struct net_device *dev)
 
 			WRITE_ONCE(p->tc_cache, tc);
 			if ((tp - tc) >= RING_SZ) {
-				dev->stats.tx_dropped++;
-				dev_kfree_skb_any(skb);
-				return NETDEV_TX_OK;
+				/* ring full: push back on the qdisc instead of dropping.
+				 * Flag after stop, then re-check, so no wakeup is lost. */
+				struct netdev_queue *q =
+					netdev_get_tx_queue(dev, skb_get_queue_mapping(skb));
+
+				netif_tx_stop_queue(q);
+				WRITE_ONCE(p->tx_stopped, 1);
+				smp_mb();
+				tc = prd(p, C_TX_CONS);
+				WRITE_ONCE(p->tc_cache, tc);
+				if ((tp - tc) >= RING_SZ)
+					return NETDEV_TX_BUSY;
+				netif_tx_start_queue(q);
+				continue;
 			}
 		}
 		if ((u32)atomic_cmpxchg(&p->tx_claim, (int)tp, (int)(tp + 1)) == tp)
@@ -283,6 +299,22 @@ static int oct_drain(struct host_port *p, int tid, int budget)
 	return n;
 }
 
+/* Reopen the TX queues stopped by oct_xmit once the card has freed a quarter of the ring. */
+static void oct_tx_wake(struct host_port *p)
+{
+	u32 tc;
+
+	if (!READ_ONCE(p->tx_stopped))
+		return;
+	tc = prd(p, C_TX_CONS);
+	WRITE_ONCE(p->tc_cache, tc);
+	if ((u32)atomic_read(&p->tx_claim) - tc > RING_SZ - RING_SZ / 4)
+		return;
+	WRITE_ONCE(p->tx_stopped, 0);
+	smp_mb();
+	netif_tx_wake_all_queues(p->ndev);
+}
+
 /* Busy-poll kthread: drains continuously (no ~1ms timer/jiffy granularity that
  * capped throughput). Backs off only when the ring is empty. */
 static int poll_fn(void *arg)
@@ -292,13 +324,21 @@ static int poll_fn(void *arg)
 	int tid = pa->tid;
 	unsigned int idle = 0;
 
+	/* This thread IS the NIC's RX interrupt: the ring holds ~1.5 ms of 1500-byte frames at 1G, so
+	 * waiting for a normal scheduler turn on a loaded host (load 50+) overflows it and drops. */
+	sched_set_fifo_low(current);
 	while (!kthread_should_stop()) {
 		int did;
 
 		local_bh_disable();		/* netif_receive_skb needs BH context */
 		did = oct_drain(p, tid, 64);
+		if (tid == 0)
+			oct_tx_wake(p);
 		local_bh_enable();
-		if (did) {
+		if (did == 64) {	/* backlog: a sleep here can overflow the 128-slot ring */
+			idle = 0;
+			cond_resched();
+		} else if (did) {
 			idle = 0;
 			/* small gap so the C_RX_PROD MMIO polling doesn't saturate the
 			 * PCIe link and starve the card's inbound DMA writes */
@@ -317,6 +357,12 @@ static int oct_open(struct net_device *dev)
 	struct host_port *p = PORT(dev);
 	int i;
 
+	/* The card resets its indices only when DMA is (re)armed, i.e. at module load. A plain
+	 * down/up must therefore carry on from where it was: restarting from 0 desynced the phase
+	 * bits and left the port deaf until a module reload. */
+	if (p->synced)
+		goto start;
+	p->synced = true;
 	p->tp_shadow = prd(p, C_TX_PROD);	/* sync shadows to current ring */
 	p->tc_cache  = prd(p, C_TX_CONS);
 	atomic_set(&p->tx_claim, 0);		/* fresh TX ring (card resets tx_cons + seeds phase at arm) */
@@ -327,8 +373,6 @@ static int oct_open(struct net_device *dev)
 	if (hrx)			/* hrx ring is fresh at 0 (card realigns claim at arm) */
 		p->rc_shadow = 0;
 	pwr(p, C_RX_CONS, p->rc_shadow);
-	pwr(p, C_HOST_READY, 1);
-	netif_start_queue(dev);
 
 	/* multi-thread drain only where slots carry an independent per-slot phase */
 	if (!hrx && !lockfree)
@@ -342,6 +386,10 @@ static int oct_open(struct net_device *dev)
 
 	for (i = 0; i < rxthreads; i++)
 		p->rc_pub[i] = p->rc_shadow + i;	/* thread i owns slots ==i (mod rxthreads) */
+start:
+	pwr(p, C_HOST_READY, 1);
+	p->tx_stopped = 0;
+	netif_tx_start_all_queues(dev);
 	for (i = 0; i < rxthreads; i++) {
 		poll_args[p->idx][i].p = p;
 		poll_args[p->idx][i].tid = i;
@@ -354,7 +402,7 @@ static int oct_open(struct net_device *dev)
 	}
 	if (!p->poll_threads[0]) {
 		pwr(p, C_HOST_READY, 0);
-		netif_stop_queue(dev);
+		netif_tx_stop_all_queues(dev);
 		return -ENOMEM;
 	}
 	return 0;
@@ -364,7 +412,7 @@ static int oct_stop(struct net_device *dev)
 	struct host_port *p = PORT(dev);
 	int i;
 
-	netif_stop_queue(dev);
+	netif_tx_disable(dev);			/* also waits for a running oct_xmit */
 	for (i = 0; i < 8; i++)
 		if (p->poll_threads[i]) {
 			kthread_stop(p->poll_threads[i]);

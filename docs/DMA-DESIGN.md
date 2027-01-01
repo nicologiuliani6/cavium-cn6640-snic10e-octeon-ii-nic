@@ -53,6 +53,7 @@ card_phys = (1ull << 63) | ((u64)subid << 34) | (H & 0x3FFFFFFFF)
 The host writes frames straight into the BAR2 TX buffer with write-combining, claiming
 slots by CAS so several TX queues (`ntxq`) fill the one ring in parallel; the card drains by
 phase bit and hands PKO a frag pointing at the window slot (`zc=1`) instead of copying.
+(`zc=1` is no longer used: it corrupts data under load, see [PERFORMANCE](PERFORMANCE.md).)
 
 The alternative — the card DMA-*reads* the frame out of host RAM (`ztx=1`, inbound DPI) — is
 implemented and works, but is read-latency-bound at ~6.6 Gb/s against ~7.75 Gb/s for plain PIO
